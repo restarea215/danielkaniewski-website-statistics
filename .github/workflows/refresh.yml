@@ -15,10 +15,13 @@ on:
         description: Test that invalid input cannot replace the deployed snapshot
         type: boolean
         default: false
-  # Activate after the hosted manual refresh and failure tests pass.
-  # schedule:
-  #   - cron: '13 6 1 * *'
-  #     timezone: America/New_York
+      test_deployment_failure:
+        description: Test that a failed Pages deploy leaves the prior snapshot available
+        type: boolean
+        default: false
+  schedule:
+    - cron: '13 6 1 * *'
+      timezone: America/New_York
 
 permissions:
   contents: read
@@ -74,6 +77,8 @@ jobs:
       - name: Deploy the validated JSON
         id: pages
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        with:
+          artifact_name: ${{ inputs.test_deployment_failure && 'deliberately-missing-pages-artifact' || 'github-pages' }}
 
   record:
     needs: [collect, deploy]
