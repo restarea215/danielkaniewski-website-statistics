@@ -1,0 +1,99 @@
+name: Refresh website statistics
+
+on:
+  workflow_dispatch:
+    inputs:
+      validate_only:
+        description: Validate the live collection without publishing
+        type: boolean
+        default: false
+      reviewed_change:
+        description: Accept a large change after reconciling it with Squarespace
+        type: boolean
+        default: false
+      test_validation_failure:
+        description: Test that invalid input cannot replace the deployed snapshot
+        type: boolean
+        default: false
+  # Activate after the hosted manual refresh and failure tests pass.
+  # schedule:
+  #   - cron: '13 6 1 * *'
+  #     timezone: America/New_York
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-statistics
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      snapshot: ${{ steps.collect.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Validate the public collection
+        id: collect
+        env:
+          CHECK_ONLY: ${{ inputs.validate_only || false }}
+          REVIEWED_CHANGE: ${{ inputs.reviewed_change || false }}
+          TEST_VALIDATION_FAILURE: ${{ inputs.test_validation_failure || false }}
+        run: |
+          if [ "$TEST_VALIDATION_FAILURE" = 'true' ]; then
+            printf '%s\n' '{}' > snapshot.json
+          fi
+          node collect.mjs
+          if [ -f dist/snapshot.json ]; then
+            printf 'snapshot=%s\n' "$(cat dist/snapshot.json)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Stage the validated JSON
+        if: ${{ !inputs.validate_only }}
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: dist
+
+  deploy:
+    if: ${{ !inputs.validate_only }}
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - name: Deploy the validated JSON
+        id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+
+  record:
+    needs: [collect, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+      - name: Commit the successfully deployed snapshot
+        env:
+          SNAPSHOT: ${{ needs.collect.outputs.snapshot }}
+        run: |
+          test -n "$SNAPSHOT"
+          printf '%s\n' "$SNAPSHOT" > snapshot.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- snapshot.json
+          git diff --cached --quiet && exit 0
+          git commit -m 'Record validated website statistics'
+          git push origin HEAD:main
