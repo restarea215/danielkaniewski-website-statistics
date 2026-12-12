@@ -21,7 +21,7 @@ export function validateCounts(counts) {
     'Inconsistent category memberships');
 }
 
-function nextPage(pagination) {
+function nextPage(pagination, category) {
   if (pagination.nextPage === false || pagination.nextPage === undefined) {
     requireCondition(!pagination.nextPageUrl, 'Terminal page also provides a next URL');
     return null;
@@ -33,15 +33,20 @@ function nextPage(pagination) {
   requireCondition(next.origin === origin && next.pathname === archive && !next.username && !next.password &&
     /^[0-9]{1,16}$/.test(offset ?? '') && next.searchParams.getAll('offset').length === 1,
   'Unexpected pagination URL');
-  return new URL(archive + '?offset=' + offset + '&format=json', origin).href;
+  const filters = next.searchParams.getAll('category');
+  requireCondition(category ? filters.length === 1 && filters[0] === category : !filters.length,
+    'Pagination changed the category filter');
+  const filter = category ? '&category=' + encodeURIComponent(category) : '';
+  return new URL(archive + '?offset=' + offset + filter + '&format=json', origin).href;
 }
 
-export async function collect(loadPage, now = Date.now()) {
-  const ids = new Set();
+async function scan(loadPage, now, category = null, revision = null) {
+  const records = new Map();
   const paths = new Set();
   const visited = new Set();
   const counts = { speaking: 0, media: 0, publications: 0, total: 0 };
-  let url = new URL(archive + '?format=json', origin).href;
+  const listing = category ? archive + '/category/' + encodeURIComponent(category) : archive;
+  let url = new URL(listing + '?format=json', origin).href;
   let head;
   while (url) {
     requireCondition(visited.size < 250 && !visited.has(url), 'Pagination repeated or exceeded its safety limit');
@@ -52,6 +57,8 @@ export async function collect(loadPage, now = Date.now()) {
       meta.fullUrl === archive && meta.enabled === true && meta.draft === false && meta.passwordProtected === false &&
       !page?.pagePreviewContext?.isPreviewMode &&
       Number.isSafeInteger(meta.itemCount) && Number.isSafeInteger(meta.updatedOn), 'Unexpected public collection metadata');
+    requireCondition((page.categoryFilter ?? null) === category, 'Unexpected category listing');
+    requireCondition(revision === null || meta.updatedOn === revision, 'Revision changed between listings');
     head ??= { total: meta.itemCount, revision: meta.updatedOn };
     requireCondition(head.total === meta.itemCount && head.revision === meta.updatedOn, 'Collection changed during scan');
     const pagination = page.pagination;
@@ -67,22 +74,47 @@ export async function collect(loadPage, now = Date.now()) {
         /^\/thought-leadership\/(?:thought-leadership\/)?[^/?#]+\/?$/.test(item.fullUrl),
       'Invalid canonical item path');
       const path = item.fullUrl.replace(/\/$/, '');
-      requireCondition(!ids.has(item.id) && !paths.has(path), 'Duplicate Squarespace item ID or canonical path');
-      ids.add(item.id);
+      requireCondition(!records.has(item.id) && !paths.has(path), 'Duplicate Squarespace item ID or canonical path');
       paths.add(path);
       const categories = item.categories;
       requireCondition(Array.isArray(categories) && categories.length > 0 &&
         new Set(categories).size === categories.length &&
         categories.every(category => Object.hasOwn(categoryKeys, category)), 'Unexpected native category');
-      for (const category of categories) counts[categoryKeys[category]] += 1;
+      requireCondition(!category || categories.includes(category), 'Item outside requested category');
+      records.set(item.id, { path, categories: [...categories].sort() });
+      for (const name of categories) counts[categoryKeys[name]] += 1;
     }
-    url = nextPage(pagination);
+    url = nextPage(pagination, category);
     requireCondition(!url || page.items.length === pagination.pageSize, 'Short page before pagination ended');
   }
-  counts.total = ids.size;
-  requireCondition(counts.total === head?.total, 'Unique item count differs from Squarespace collection total');
+  counts.total = records.size;
+  return { records, counts, pages: visited.size, head };
+}
+
+export async function collect(loadPage, now = Date.now()) {
+  const { records, counts, pages, head } = await scan(loadPage, now);
   validateCounts(counts);
-  return { counts, pages: visited.size };
+  requireCondition(counts.total <= head.total, 'Published records exceed collection total');
+  if (counts.total < head.total) {
+    // Each native listing has its own pagination, ID set and path set. Cross-listed
+    // items must occur once in every assigned listing with the same full metadata.
+    const listingPages = {};
+    for (const name of Object.keys(categoryKeys)) {
+      const listing = await scan(loadPage, now, name, head.revision);
+      listingPages[name] = listing.pages;
+      requireCondition(listing.records.size === counts[categoryKeys[name]],
+        'Membership count mismatch in ' + name);
+      for (const [id, item] of listing.records) {
+        const master = records.get(id);
+        requireCondition(master && master.path === item.path &&
+          master.categories.join('|') === item.categories.join('|'),
+        'Published ID, path or categories disagree in ' + name);
+      }
+    }
+    console.log('Reconciled Squarespace metadata with independent category listings',
+      JSON.stringify({ reported: head.total, published: counts.total, listingPages }));
+  }
+  return { counts, pages };
 }
 
 export function validateDelta(current, previous, allowReviewedChange = false) {
@@ -142,4 +174,3 @@ if (typeof process !== 'undefined' && process.argv[1] &&
     process.exitCode = 1;
   });
 }
-
