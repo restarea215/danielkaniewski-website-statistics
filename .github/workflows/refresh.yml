@@ -20,7 +20,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: '13 6 1 * *'
+    - cron: '13 6 * * 1'
       timezone: America/New_York
 
 permissions:
